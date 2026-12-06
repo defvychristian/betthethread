@@ -32,18 +32,100 @@ const TARGETS = {
   // window), NOT a close — resolve it manually with Pyth history evidence.
 };
 
+/**
+ * Price for resolution. Primary: Pyth Hermes latest price.
+ * STATUS 6 Dec 2026 (verified): Hermes /v2/updates/price/latest returns
+ * HTTP 401 "unauthorized" from this network (price_feeds listing still 200).
+ * Fallbacks are free public spot-price APIs (no key) verified working
+ * 6 Dec 2026: Coinbase, CoinGecko, Kraken. They are EVIDENCE for the
+ * creator's resolution decision — not an on-chain oracle. Cross-check at
+ * least two sources before resolving a price market. Never invent a price.
+ */
+const COINGECKO_IDS = { SOL: "solana", BTC: "bitcoin", ETH: "ethereum" };
+const KRAKEN_PAIRS = { SOL: "SOLUSD", BTC: "XBTUSD", ETH: "ETHUSD" };
+
+async function fetchFallbackPrice(symbol) {
+  // Coinbase spot
+  try {
+    const res = await fetch(`https://api.coinbase.com/v2/prices/${symbol}-USD/spot`);
+    if (res.ok) {
+      const body = await res.json();
+      const price = Number(body.data?.amount);
+      if (Number.isFinite(price) && price > 0)
+        return { price, publishTime: Math.floor(Date.now() / 1000), source: "coinbase" };
+    }
+  } catch {}
+  // CoinGecko simple price
+  try {
+    const id = COINGECKO_IDS[symbol];
+    const res = await fetch(
+      `https://api.coingecko.com/api/v3/simple/price?ids=${id}&vs_currencies=usd`,
+    );
+    if (res.ok) {
+      const body = await res.json();
+      const price = body[id]?.usd;
+      if (Number.isFinite(price) && price > 0)
+        return { price, publishTime: Math.floor(Date.now() / 1000), source: "coingecko" };
+    }
+  } catch {}
+  // Kraken public ticker (last trade close)
+  try {
+    const res = await fetch(`https://api.kraken.com/0/public/Ticker?pair=${KRAKEN_PAIRS[symbol]}`);
+    if (res.ok) {
+      const body = await res.json();
+      if (!body.error?.length) {
+        const entry = Object.values(body.result || {})[0];
+        const price = Number(entry?.c?.[0]);
+        if (Number.isFinite(price) && price > 0)
+          return { price, publishTime: Math.floor(Date.now() / 1000), source: "kraken" };
+      }
+    }
+  } catch {}
+  return null;
+}
+
 async function pythPrice(symbol) {
-  const feeds = await (
-    await fetch(`https://hermes.pyth.network/v2/price_feeds?query=${symbol}/USD`)
-  ).json();
-  const feed = feeds.find((f) => f.attributes.symbol === `Crypto.${symbol}/USD`) || feeds[0];
-  if (!feed) throw new Error(`no Pyth feed for ${symbol}`);
-  const body = await (
-    await fetch(`https://hermes.pyth.network/v2/updates/price/latest?ids[]=${feed.id}`)
-  ).json();
-  const p = body.parsed?.[0]?.price;
-  if (!p) throw new Error("no Pyth price");
-  return { price: Number(p.price) * 10 ** p.expo, publishTime: p.publish_time, feedId: feed.id };
+  try {
+    const feeds = await (
+      await fetch(`https://hermes.pyth.network/v2/price_feeds?query=${symbol}/USD`)
+    ).json();
+    const feed = feeds.find((f) => f.attributes.symbol === `Crypto.${symbol}/USD`) || feeds[0];
+    if (feed) {
+      const res = await fetch(
+        `https://hermes.pyth.network/v2/updates/price/latest?ids[]=${feed.id}`,
+      );
+      if (res.ok) {
+        const body = await res.json();
+        const p = body.parsed?.[0]?.price;
+        if (p)
+          return {
+            price: Number(p.price) * 10 ** p.expo,
+            publishTime: p.publish_time,
+            feedId: feed.id,
+            source: "pyth-hermes",
+          };
+      }
+    }
+  } catch {}
+  const fb = await fetchFallbackPrice(symbol);
+  if (fb) return { ...fb, feedId: `${fb.source}:${symbol}-USD` };
+  throw new Error(`no price for ${symbol} (Hermes 401 + all fallbacks failed)`);
+}
+
+// The egress proxy blocks wss, so the SDK's confirmTransaction via
+// websocket times out even when the tx is finalized on-chain (proven in
+// spike/quickstart/run-patched.cjs). Confirm via HTTP polling instead.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function verifyFinalized(conn, sig) {
+  const deadline = Date.now() + 90000;
+  while (Date.now() < deadline) {
+    const st = await conn.getSignatureStatuses([sig], { searchTransactionHistory: true });
+    const v = st && st.value && st.value[0];
+    if (v && v.confirmationStatus === "finalized") return v;
+    if (v && v.err) throw new Error(`tx err: ${JSON.stringify(v.err)}`);
+    await sleep(2000);
+  }
+  throw new Error(`not finalized within 90s: ${sig}`);
 }
 
 async function main() {
@@ -71,10 +153,10 @@ async function main() {
       console.error(`No Pyth target configured for "${slugOrId}". Resolve manually with yes|no.`);
       process.exit(1);
     }
-    const { price, publishTime } = await pythPrice(pythSymbol);
+    const { price, publishTime, source } = await pythPrice(pythSymbol);
     side = (t.direction === "above" ? price > t.target : price < t.target) ? "yes" : "no";
     console.log(
-      `Pyth ${pythSymbol}/USD = $${price} at ${new Date(publishTime * 1000).toISOString()} ` +
+      `${source} ${pythSymbol}/USD = $${price} at ${new Date(publishTime * 1000).toISOString()} ` +
         `(target $${t.target} ${t.direction}) -> resolve ${side.toUpperCase()}`,
     );
   }
@@ -91,6 +173,12 @@ async function main() {
   }
   const kp = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(keypairPath, "utf8"))));
   const connection = new Connection(RPC, "confirmed");
+  // HTTP-poll confirmation (wss blocked by egress proxy — see verifyFinalized).
+  connection.confirmTransaction = async (strategy) => {
+    const sig = typeof strategy === "string" ? strategy : strategy.signature;
+    const v = await verifyFinalized(connection, sig);
+    return { context: { slot: v.slot }, value: { err: v.err } };
+  };
   const provider = new AnchorProvider(connection, new Wallet(kp), { commitment: "confirmed" });
   const client = PmAmmClient.fromProvider(provider, PROGRAM_ID, USDC_MINT);
 
