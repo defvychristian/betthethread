@@ -1,0 +1,34 @@
+{
+  "sol-above-55-dec6": {
+    "marketId": 87683356446362,
+    "pda": "EBX6F1puiyTcN7TKUWBBdWjV48vAx3AYFVKZdUs6LVbV"
+  },
+  "btc-above-45k-dec8": {
+    "marketId": 214290974335310,
+    "pda": "Ew3jWNBZfX1DULGh7mBQk2u884LUxjDPhcRJKVk23EkA"
+  },
+  "sol-above-60-dec12": {
+    "marketId": 88444032340384,
+    "pda": "HRPHKLEgdubcr51ZzNvYQw2EWGnxKpggb7F4P35MZUxM"
+  },
+  "btc-touches-50k-dec15": {
+    "marketId": 6556443513734,
+    "pda": "HNoRT7raoK3qiRWx1gAVpw6zR1TRd9vebak3AzuPWqYd"
+  },
+  "sol-outperforms-btc-dec13": {
+    "marketId": 83542659883985,
+    "pda": "D4mX7vMpjpzcGrdzW9Mwr1oFBL78ppy1g5A3t7eEkE2V"
+  },
+  "post-1000-likes-dec12": {
+    "marketId": 66387104989638,
+    "pda": "APmHufCQARwReqGPyYoroGmmJTTxMsrMaXBCCcgZkTBw"
+  },
+  "100-trades-dec12": {
+    "marketId": 16472804896830,
+    "pda": "D63rKWEdzjAsJp6aw3kXM8RBRu9R4y8Rp3PL4SagEqSo"
+  },
+  "50-unique-traders-dec15": {
+    "marketId": 278141978206950,
+    "pda": "E932PrpZFm2SF7t4cdNw7M4qrq9nR4X3c9y6mi9uniqJ"
+  }
+}
