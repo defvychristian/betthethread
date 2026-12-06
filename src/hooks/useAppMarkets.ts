@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { loadAppMarkets } from "@/lib/pm-amm";
+import { demoAppMarkets, loadAppMarkets } from "@/lib/pm-amm";
 import { demoDeltas } from "@/lib/demo-store";
 import { POLL_INTERVAL_MS } from "@/lib/constants";
 import type { AppMarket } from "@/lib/types";
@@ -25,6 +25,16 @@ export function useAppMarkets() {
       setLiveCount(res.liveCount);
       setRpcOk(res.rpcOk);
     } catch {
+      // Never leave the list empty: show the 8 seeded demo markets.
+      // (6 Dec 2026: a throw here rendered /markets + homepage as 0 cards
+      // even though the seeded data was fine.)
+      try {
+        const demo = demoAppMarkets({ demoTrades: demoDeltas() });
+        setMarkets(demo.markets);
+        setLiveCount(demo.liveCount);
+      } catch {
+        // last resort: keep previous markets, just mark RPC down
+      }
       setRpcOk(false);
     } finally {
       setLoading(false);

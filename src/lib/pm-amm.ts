@@ -76,57 +76,56 @@ export async function fetchLiveMarketStates(
   }
 }
 
-/** Demo epoch: stable across reloads (localStorage) so countdowns don't reset. */
+/** Demo epoch: stable across reloads (localStorage) so countdowns don't reset.
+ * Guarded: if storage is unavailable/blocked, fall back to now so the
+ * market list never dies on a storage throw. */
 const DEMO_EPOCH_KEY = "betthethread-demo-epoch";
 export function demoEpochSecs(): number {
   if (typeof window === "undefined") return Math.floor(Date.now() / 1000);
-  const saved = Number(window.localStorage.getItem(DEMO_EPOCH_KEY) ?? 0);
-  if (saved > 0) return saved;
-  const now = Math.floor(Date.now() / 1000);
-  window.localStorage.setItem(DEMO_EPOCH_KEY, String(now));
-  return now;
+  try {
+    const saved = Number(window.localStorage.getItem(DEMO_EPOCH_KEY) ?? 0);
+    if (saved > 0) return saved;
+    const now = Math.floor(Date.now() / 1000);
+    window.localStorage.setItem(DEMO_EPOCH_KEY, String(now));
+    return now;
+  } catch {
+    return Math.floor(Date.now() / 1000);
+  }
+}
+
+/** Race a promise against a timeout so a hung devnet RPC can never stall
+ * the market list forever (public devnet getProgramAccounts is slow and
+ * 429-prone). Resolves null on timeout. */
+async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      p,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), ms);
+      }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**
- * Build the market list the UI renders: seeded config + live on-chain state
- * where available, demo simulation everywhere else.
+ * Pure demo fallback: the 8 seeded markets with demo numbers, no RPC, no
+ * storage, no network. Used whenever live loading fails so the list NEVER
+ * renders empty — an empty list is what users saw on the live site.
  */
-export async function loadAppMarkets(opts: {
-  rpc?: string;
+export function demoAppMarkets(opts: {
   demoTrades?: Record<string, { volumeDelta: number; tradesDelta: number; priceShift: number }>;
-}): Promise<{ markets: AppMarket[]; liveCount: number; rpcOk: boolean }> {
+} = {}): { markets: AppMarket[]; liveCount: number; rpcOk: boolean } {
   const epoch = demoEpochSecs();
-  const liveMap = await loadLiveMap();
-  const liveStates = await fetchLiveMarketStates(opts.rpc);
-  const rpcOk = liveStates !== null;
-
   const markets: AppMarket[] = SEEDED_MARKETS.map((seed) => {
-    const liveRef = liveMap?.[seed.slug];
-    const onChain = liveStates?.get(seed.question);
     const demo = opts.demoTrades?.[seed.slug];
-
-    if (onChain) {
-      const st = marketState(onChain.account);
-      return {
-        ...seed,
-        live: liveRef ?? {
-          marketId: onChain.account.marketId.toNumber(),
-          pda: onChain.pda.toBase58(),
-        },
-        endsAt: onChain.account.endTs.toNumber(),
-        yesPrice: st.price,
-        volumeUsdc:
-          seed.demoVolumeUsdc + (demo?.volumeDelta ?? 0),
-        trades: seed.demoTrades + (demo?.tradesDelta ?? 0),
-        resolved: onChain.account.resolved,
-        winner: st.winner,
-        isDemo: false,
-      };
-    }
-
     return {
       ...seed,
-      live: liveRef,
+      live: undefined,
       endsAt: epoch + seed.durationSecs,
       yesPrice: clamp01(seed.seedPrice + (demo?.priceShift ?? 0)),
       volumeUsdc: seed.demoVolumeUsdc + (demo?.volumeDelta ?? 0),
@@ -136,9 +135,115 @@ export async function loadAppMarkets(opts: {
       isDemo: true,
     };
   });
+  return { markets, liveCount: 0, rpcOk: false };
+}
 
-  const merged = appendUnknownLiveMarkets(markets, liveStates);
-  return { markets: merged, liveCount: merged.filter((m) => !m.isDemo).length, rpcOk };
+/**
+ * Build the market list the UI renders: seeded config + live on-chain state
+ * where available, demo simulation everywhere else.
+ *
+ * Robustness (learned 6 Dec 2026 — live /markets rendered empty):
+ * - Seeded markets are read DIRECTLY by PDA from live-markets.json
+ *   (8 cheap account fetches), NOT via fetchAllMarkets, which dumps all
+ *   ~9,700 devnet markets (~7 MB) and can hang/429 in the browser.
+ * - Every on-chain read is per-market guarded: one bad market can never
+ *   kill the whole list; that seed just falls back to demo.
+ * - Unknown community markets come from fetchAllMarkets only behind a
+ *   10s timeout, capped at 20 — thousands of 1s-interval Countdown cards
+ *   would freeze the tab.
+ * - The whole function never throws: on catastrophic failure it returns
+ *   the pure demo list instead of an empty list.
+ */
+export async function loadAppMarkets(opts: {
+  rpc?: string;
+  demoTrades?: Record<string, { volumeDelta: number; tradesDelta: number; priceShift: number }>;
+}): Promise<{ markets: AppMarket[]; liveCount: number; rpcOk: boolean }> {
+  try {
+    const epoch = demoEpochSecs();
+    const liveMap = await loadLiveMap();
+    const demo = demoAppMarkets(opts);
+
+    // Direct PDA reads for the 8 seeded markets (cheap, no giant dump).
+    let liveStates: Map<string, { account: MarketAccount; pda: PublicKey }> | null = null;
+    let rpcOk = false;
+    if (liveMap) {
+      try {
+        const client = readOnlyClient(opts.rpc);
+        const reads = await withTimeout(
+          Promise.allSettled(
+            SEEDED_MARKETS.map(async (seed) => {
+              const ref = liveMap[seed.slug];
+              if (!ref) return null;
+              const account = await client.fetchMarket(new PublicKey(ref.pda));
+              return account ? { seed, account, pda: new PublicKey(ref.pda) } : null;
+            }),
+          ),
+          10_000,
+        );
+        if (reads) {
+          liveStates = new Map();
+          for (const r of reads) {
+            if (r.status !== "fulfilled" || !r.value) continue;
+            try {
+              liveStates.set(r.value.seed.question, {
+                account: r.value.account,
+                pda: r.value.pda,
+              });
+              rpcOk = true;
+            } catch {
+              // one bad seeded market -> demo fallback for that seed only
+            }
+          }
+        }
+      } catch {
+        liveStates = null;
+      }
+    }
+
+    const markets: AppMarket[] = SEEDED_MARKETS.map((seed) => {
+      const liveRef = liveMap?.[seed.slug];
+      const onChain = liveStates?.get(seed.question);
+      const demoM = demo.markets.find((m) => m.slug === seed.slug)!;
+      if (onChain) {
+        try {
+          const st = marketState(onChain.account);
+          return {
+            ...seed,
+            live: liveRef ?? {
+              marketId: onChain.account.marketId.toNumber(),
+              pda: onChain.pda.toBase58(),
+            },
+            endsAt: onChain.account.endTs.toNumber(),
+            yesPrice: st.price,
+            volumeUsdc: demoM.volumeUsdc,
+            trades: demoM.trades,
+            resolved: onChain.account.resolved,
+            winner: st.winner,
+            isDemo: false,
+          };
+        } catch {
+          return { ...demoM, live: liveRef };
+        }
+      }
+      return { ...demoM, live: liveRef };
+    });
+
+    // Community markets (user-created) — best effort only, capped at 20.
+    try {
+      const all = await withTimeout(fetchLiveMarketStates(opts.rpc), 10_000);
+      if (all) {
+        rpcOk = true;
+        const extras = appendUnknownLiveMarkets(markets, all);
+        const merged = [...markets, ...extras.slice(markets.length, markets.length + 20)];
+        return { markets: merged, liveCount: merged.filter((m) => !m.isDemo).length, rpcOk };
+      }
+    } catch {
+      // extras are optional; seeded list already stands
+    }
+    return { markets, liveCount: markets.filter((m) => !m.isDemo).length, rpcOk };
+  } catch {
+    return demoAppMarkets(opts);
+  }
 }
 
 /**
@@ -155,27 +260,34 @@ export function appendUnknownLiveMarkets(
   const extra: AppMarket[] = [];
   for (const [name, { account, pda }] of liveStates) {
     if (known.has(name)) continue;
-    const st = marketState(account);
-    extra.push({
-      slug: `live-${account.marketId.toString()}`,
-      question: name,
-      category: "community",
-      seedPrice: st.price,
-      durationSecs: Math.max(account.endTs.toNumber() - account.startTs.toNumber(), 300),
-      depositUsdc: 0,
-      resolution: { kind: "manual" },
-      demoVolumeUsdc: 0,
-      demoTrades: 0,
-      blurb: "Created on-chain by a BetTheThread user.",
-      live: { marketId: account.marketId.toNumber(), pda: pda.toBase58() },
-      endsAt: account.endTs.toNumber(),
-      yesPrice: st.price,
-      volumeUsdc: 0,
-      trades: 0,
-      resolved: account.resolved,
-      winner: st.winner,
-      isDemo: false,
-    });
+    // Per-market guard: one malformed on-chain account must never kill
+    // the whole list (and cap the scan — devnet holds ~9,700 markets).
+    if (extra.length >= 20) break;
+    try {
+      const st = marketState(account);
+      extra.push({
+        slug: `live-${account.marketId.toString()}`,
+        question: name,
+        category: "community",
+        seedPrice: st.price,
+        durationSecs: Math.max(account.endTs.toNumber() - account.startTs.toNumber(), 300),
+        depositUsdc: 0,
+        resolution: { kind: "manual" },
+        demoVolumeUsdc: 0,
+        demoTrades: 0,
+        blurb: "Created on-chain by a BetTheThread user.",
+        live: { marketId: account.marketId.toNumber(), pda: pda.toBase58() },
+        endsAt: account.endTs.toNumber(),
+        yesPrice: st.price,
+        volumeUsdc: 0,
+        trades: 0,
+        resolved: account.resolved,
+        winner: st.winner,
+        isDemo: false,
+      });
+    } catch {
+      continue;
+    }
   }
   return [...markets, ...extra];
 }
